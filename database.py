@@ -80,7 +80,6 @@ class DatabaseManager:
             conn.executescript(SCHEMA_SQL)
             conn.commit()
 
-    # --- Tariffs ---
 
     def insert_tariff(self, tariff: TariffRule) -> TariffRule:
         sql = """
@@ -148,7 +147,6 @@ class DatabaseManager:
             conn.commit()
             return cursor.rowcount > 0
 
-    # --- Parking Spots ---
 
     def insert_spot(self, spot: ParkingSpot) -> ParkingSpot:
         sql = """
@@ -213,7 +211,6 @@ class DatabaseManager:
             conn.commit()
             return cursor.rowcount > 0
 
-    # --- Vehicles ---
 
     def insert_vehicle(self, vehicle: Vehicle) -> Vehicle:
         sql = """
@@ -276,7 +273,6 @@ class DatabaseManager:
             conn.commit()
             return cursor.rowcount > 0
 
-    # --- Sessions & Business Transaction ---
 
     def get_all_sessions(self) -> list[ParkingSession]:
         sql = """
