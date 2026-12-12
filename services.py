@@ -1,6 +1,7 @@
+from datetime import datetime
 import sqlite3
 from database import DatabaseManager
-from models import ParkingSpot, TariffRule, Vehicle
+from models import ParkingSession, ParkingSpot, TariffRule, Vehicle
 
 STUB_MESSAGE = "Функція буде реалізована пізніше."
 
@@ -138,6 +139,78 @@ class ParkingService:
         else:
             for sess in sessions:
                 print(f"  {sess}")
+
+    def start_parking_session(self) -> None:
+        print("\n--- Початок сесії паркування ---")
+        spots = self.db.get_all_spots()
+        vehicles = self.db.get_all_vehicles()
+
+        if not spots:
+            print("Немає доступних паркувальних місць. Спочатку додайте місце (пункт 2).")
+            return
+        if not vehicles:
+            print("Немає зареєстрованих автомобілів. Спочатку зареєструйте авто (пункт 3).")
+            return
+
+        print("Паркувальні місця:")
+        for s in spots:
+            print(f"  ID {s.id}: код={s.spot_code}, зона={s.zone}, тариф_ID={s.tariff_id}, статус={s.status}")
+
+        print("\nЗареєстровані автомобілі:")
+        for v in vehicles:
+            print(f"  ID {v.id}: номер={v.plate_number}, модель={v.model}, контакт={v.owner_contact}")
+
+        spot_id = self._read_int("\nВведіть ID паркувального місця: ")
+        if spot_id is None:
+            return
+        vehicle_id = self._read_int("Введіть ID автомобіля: ")
+        if vehicle_id is None:
+            return
+
+        spot = self.db.get_spot_by_id(spot_id)
+        if spot is None:
+            print(f"Відмова: паркувальне місце з ID {spot_id} не знайдено.")
+            return
+
+        vehicle = self.db.get_vehicle_by_id(vehicle_id)
+        if vehicle is None:
+            print(f"Відмова: автомобіль з ID {vehicle_id} не знайдено.")
+            return
+
+        if not spot.is_available():
+            print(f"Відмова: місце {spot.spot_code} недоступне для початку сесії (статус: {spot.status}).")
+            return
+
+        if self.db.has_active_session_for_spot(spot.id):
+            print(f"Відмова: для місця {spot.spot_code} уже існує активна сесія.")
+            return
+
+        if self.db.has_active_session_for_vehicle(vehicle.id):
+            print(f"Відмова: автомобіль {vehicle.plate_number} уже перебуває в активній сесії паркування.")
+            return
+
+        start_time_dt = datetime.now()
+        new_session = ParkingSession(
+            id=0,
+            spot_id=spot.id,
+            vehicle_id=vehicle.id,
+            start_time=start_time_dt,
+            end_time=None,
+            total_cost=0.0,
+            status="active",
+        )
+
+        try:
+            created = self.db.start_parking_session_tx(new_session)
+            updated_spot = self.db.get_spot_by_id(spot.id)
+            print("Сесію паркування успішно розпочато!")
+            print(f"  Сесія: {created}")
+            print(f"  Авто: {vehicle.plate_number} ({vehicle.model})")
+            print(f"  Оновлене місце: {updated_spot}")
+        except ValueError as err:
+            print(f"Відмова: {err}")
+        except sqlite3.IntegrityError as err:
+            print(f"Помилка цілісності даних: {err}")
 
     def edit_or_delete_record(self) -> None:
         print("\n--- Редагування або видалення запису ---")
@@ -338,9 +411,6 @@ class ParkingService:
                 print(f"Автомобіль з ID {vehicle_id} видалено.")
         except sqlite3.IntegrityError:
             print("Відмова: неможливо видалити автомобіль, оскільки за ним закріплені сесії паркування.")
-
-    def start_parking_session(self) -> None:
-        print(STUB_MESSAGE)
 
     def finish_parking_session(self) -> None:
         print(STUB_MESSAGE)

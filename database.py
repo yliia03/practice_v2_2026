@@ -1,3 +1,4 @@
+from datetime import datetime
 import sqlite3
 from pathlib import Path
 from models import ParkingSession, ParkingSpot, TariffRule, Vehicle
@@ -43,6 +44,25 @@ CREATE TABLE IF NOT EXISTS parking_sessions (
 """
 
 
+def _parse_dt(value: str | datetime | None) -> datetime | None:
+    if value is None or isinstance(value, datetime):
+        return value
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return datetime.fromisoformat(value)
+
+
+def _format_dt(value: str | datetime | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M")
+    return value
+
+
 class DatabaseManager:
 
     def __init__(self, db_path: Path = DB_PATH) -> None:
@@ -60,6 +80,7 @@ class DatabaseManager:
             conn.executescript(SCHEMA_SQL)
             conn.commit()
 
+    # --- Tariffs ---
 
     def insert_tariff(self, tariff: TariffRule) -> TariffRule:
         sql = """
@@ -127,6 +148,7 @@ class DatabaseManager:
             conn.commit()
             return cursor.rowcount > 0
 
+    # --- Parking Spots ---
 
     def insert_spot(self, spot: ParkingSpot) -> ParkingSpot:
         sql = """
@@ -191,6 +213,7 @@ class DatabaseManager:
             conn.commit()
             return cursor.rowcount > 0
 
+    # --- Vehicles ---
 
     def insert_vehicle(self, vehicle: Vehicle) -> Vehicle:
         sql = """
@@ -253,6 +276,7 @@ class DatabaseManager:
             conn.commit()
             return cursor.rowcount > 0
 
+    # --- Sessions & Business Transaction ---
 
     def get_all_sessions(self) -> list[ParkingSession]:
         sql = """
@@ -267,10 +291,89 @@ class DatabaseManager:
                 id=row["id"],
                 spot_id=row["spot_id"],
                 vehicle_id=row["vehicle_id"],
-                start_time=row["start_time"],
-                end_time=row["end_time"],
+                start_time=_parse_dt(row["start_time"]),
+                end_time=_parse_dt(row["end_time"]),
                 total_cost=row["total_cost"],
                 status=row["status"],
             )
             for row in rows
         ]
+
+    def has_active_session_for_spot(self, spot_id: int) -> bool:
+        sql = "SELECT 1 FROM parking_sessions WHERE spot_id = ? AND status = 'active' LIMIT 1"
+        with self.get_connection() as conn:
+            return conn.execute(sql, (spot_id,)).fetchone() is not None
+
+    def has_active_session_for_vehicle(self, vehicle_id: int) -> bool:
+        sql = "SELECT 1 FROM parking_sessions WHERE vehicle_id = ? AND status = 'active' LIMIT 1"
+        with self.get_connection() as conn:
+            return conn.execute(sql, (vehicle_id,)).fetchone() is not None
+
+    def start_parking_session_tx(self, session: ParkingSession) -> ParkingSession:
+        """Створює активну сесію та переводить місце у статус 'occupied' в одній транзакції."""
+        insert_sql = """
+        INSERT INTO parking_sessions (spot_id, vehicle_id, start_time, end_time, total_cost, status)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """
+        update_spot_sql = """
+        UPDATE parking_spots
+        SET status = 'occupied'
+        WHERE id = ? AND status = 'free'
+        """
+        conn = self.get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            spot_row = conn.execute(
+                "SELECT status FROM parking_spots WHERE id = ?",
+                (session.spot_id,),
+            ).fetchone()
+            if spot_row is None:
+                raise ValueError(f"Паркувальне місце з ID {session.spot_id} не знайдено.")
+            if spot_row["status"] != "free":
+                raise ValueError(
+                    f"Місце з ID {session.spot_id} недоступне (поточний статус: {spot_row['status']})."
+                )
+
+            active_spot = conn.execute(
+                "SELECT 1 FROM parking_sessions WHERE spot_id = ? AND status = 'active' LIMIT 1",
+                (session.spot_id,),
+            ).fetchone()
+            if active_spot is not None:
+                raise ValueError(f"На місці з ID {session.spot_id} уже є активна сесія.")
+
+            active_vehicle = conn.execute(
+                "SELECT 1 FROM parking_sessions WHERE vehicle_id = ? AND status = 'active' LIMIT 1",
+                (session.vehicle_id,),
+            ).fetchone()
+            if active_vehicle is not None:
+                raise ValueError(f"Автомобіль з ID {session.vehicle_id} уже має активну сесію паркування.")
+
+            start_time_str = _format_dt(session.start_time) or datetime.now().strftime("%Y-%m-%d %H:%M")
+            end_time_str = _format_dt(session.end_time)
+
+            cursor = conn.execute(
+                insert_sql,
+                (
+                    session.spot_id,
+                    session.vehicle_id,
+                    start_time_str,
+                    end_time_str,
+                    session.total_cost,
+                    "active",
+                ),
+            )
+            spot_updated = conn.execute(update_spot_sql, (session.spot_id,))
+            if spot_updated.rowcount != 1:
+                raise RuntimeError("Не вдалося оновити статус паркувального місця на 'occupied'.")
+
+            conn.commit()
+            if cursor.lastrowid is None:
+                raise RuntimeError("Не вдалося отримати ID нової сесії паркування.")
+            session.id = int(cursor.lastrowid)
+            session.status = "active"
+            return session
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
