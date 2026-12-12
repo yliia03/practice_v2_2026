@@ -1,8 +1,43 @@
+from database import DatabaseManager
+from models import ParkingSession, ParkingSpot, TariffRule, Vehicle
+
 STUB_MESSAGE = "Функція буде реалізована пізніше."
 
 
 class ParkingService:
-    """Каркас сервісного шару для системи управління паркувальними місцями."""
+
+
+    def __init__(self, db_manager: DatabaseManager | None = None) -> None:
+        self.db = db_manager or DatabaseManager()
+
+    def create_tariff_rule(
+        self,
+        tariff_id: int,
+        name: str,
+        hourly_rate: float,
+        min_minutes: int = 60,
+        description: str = "",
+    ) -> TariffRule:
+        rule = TariffRule(
+            id=tariff_id,
+            name=name,
+            hourly_rate=hourly_rate,
+            min_minutes=min_minutes,
+            description=description,
+        )
+        if not rule.validate():
+            raise ValueError("Некоректні параметри тарифного правила.")
+        return rule
+
+    def start_session(self, session_id: int, spot: ParkingSpot, vehicle: Vehicle) -> ParkingSession:
+        spot.occupy()
+        return ParkingSession(id=session_id, spot_id=spot.id, vehicle_id=vehicle.id)
+
+    def complete_session(self, session: ParkingSession, spot: ParkingSpot, tariff: TariffRule, end_time) -> float:
+        cost = session.complete(end_time=end_time, tariff=tariff)
+        spot.release()
+        return cost
+
     def add_tariff(self) -> None:
         print(STUB_MESSAGE)
 
