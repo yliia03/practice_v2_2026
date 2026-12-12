@@ -1,6 +1,6 @@
 import sqlite3
 from database import DatabaseManager
-from models import ParkingSession, ParkingSpot, TariffRule, Vehicle
+from models import ParkingSpot, TariffRule, Vehicle
 
 STUB_MESSAGE = "Функція буде реалізована пізніше."
 
@@ -9,6 +9,18 @@ class ParkingService:
 
     def __init__(self, db_manager: DatabaseManager | None = None) -> None:
         self.db = db_manager or DatabaseManager()
+
+    def _read_int(self, prompt: str) -> int | None:
+        raw = input(prompt).strip()
+        try:
+            return int(raw)
+        except ValueError:
+            print("Помилка: введіть коректне ціле число.")
+            return None
+
+    def _confirm_action(self, prompt: str) -> bool:
+        answer = input(f"{prompt} (y/n): ").strip().lower()
+        return answer in ("y", "yes", "так", "т")
 
     def add_tariff(self) -> None:
         print("\n--- Додавання тарифного правила ---")
@@ -51,10 +63,8 @@ class ParkingService:
 
         spot_code = input("Код місця (напр. A-01): ").strip()
         zone = input("Зона / сектор: ").strip()
-        try:
-            tariff_id = int(input("ID тарифного правила: ").strip())
-        except ValueError:
-            print("Помилка: ID тарифу має бути цілим числом.")
+        tariff_id = self._read_int("ID тарифного правила: ")
+        if tariff_id is None:
             return
 
         if not spot_code or not zone:
@@ -129,6 +139,206 @@ class ParkingService:
             for sess in sessions:
                 print(f"  {sess}")
 
+    def edit_or_delete_record(self) -> None:
+        print("\n--- Редагування або видалення запису ---")
+        print("1. Редагувати тарифне правило")
+        print("2. Видалити тарифне правило")
+        print("3. Редагувати паркувальне місце")
+        print("4. Видалити паркувальне місце")
+        print("5. Редагувати автомобіль")
+        print("6. Видалити автомобіль")
+        choice = input("Оберіть дію: ").strip()
+
+        actions = {
+            "1": self._edit_tariff,
+            "2": self._delete_tariff,
+            "3": self._edit_spot,
+            "4": self._delete_spot,
+            "5": self._edit_vehicle,
+            "6": self._delete_vehicle,
+        }
+        handler = actions.get(choice)
+        if handler is None:
+            print("Невірний вибір дії.")
+            return
+        handler()
+
+    def _edit_tariff(self) -> None:
+        tariff_id = self._read_int("Введіть ID тарифу для редагування: ")
+        if tariff_id is None:
+            return
+        existing = self.db.get_tariff_by_id(tariff_id)
+        if existing is None:
+            print(f"Тариф з ID {tariff_id} не знайдено.")
+            return
+
+        print(f"Поточний запис: {existing}")
+        name = input(f"Нова назва [{existing.name}]: ").strip() or existing.name
+        raw_rate = input(f"Нова погодинна ставка [{existing.hourly_rate}]: ").strip().replace(",", ".")
+        raw_min = input(f"Новий мінімальний час, хв [{existing.min_minutes}]: ").strip()
+        description = input(f"Новий опис [{existing.description}]: ").strip()
+        if not description:
+            description = existing.description
+
+        try:
+            hourly_rate = float(raw_rate) if raw_rate else existing.hourly_rate
+            min_minutes = int(raw_min) if raw_min else existing.min_minutes
+        except ValueError:
+            print("Помилка: некоректний числовий формат ставки або хвилин.")
+            return
+
+        updated = TariffRule(
+            id=existing.id,
+            name=name,
+            hourly_rate=hourly_rate,
+            min_minutes=min_minutes,
+            description=description,
+        )
+        if not updated.validate():
+            print("Помилка: назва не може бути порожньою, ставка > 0, мінімальний час >= 0.")
+            return
+
+        try:
+            if self.db.update_tariff(updated):
+                print(f"Оновлено: {self.db.get_tariff_by_id(existing.id)}")
+        except sqlite3.IntegrityError:
+            print("Помилка: тариф з такою назвою вже існує.")
+
+    def _delete_tariff(self) -> None:
+        tariff_id = self._read_int("Введіть ID тарифу для видалення: ")
+        if tariff_id is None:
+            return
+        existing = self.db.get_tariff_by_id(tariff_id)
+        if existing is None:
+            print(f"Тариф з ID {tariff_id} не знайдено.")
+            return
+
+        print(f"Знайдено: {existing}")
+        if not self._confirm_action("Підтвердити видалення тарифу?"):
+            print("Видалення скасовано.")
+            return
+
+        try:
+            if self.db.delete_tariff(tariff_id):
+                print(f"Тариф з ID {tariff_id} видалено.")
+        except sqlite3.IntegrityError:
+            print("Відмова: неможливо видалити тариф, оскільки до нього прив'язані паркувальні місця.")
+
+    def _edit_spot(self) -> None:
+        spot_id = self._read_int("Введіть ID паркувального місця для редагування: ")
+        if spot_id is None:
+            return
+        existing = self.db.get_spot_by_id(spot_id)
+        if existing is None:
+            print(f"Паркувальне місце з ID {spot_id} не знайдено.")
+            return
+
+        print(f"Поточний запис: {existing}")
+        new_code = input(f"Новий код місця [{existing.spot_code}]: ").strip() or existing.spot_code
+        new_zone = input(f"Нова зона [{existing.zone}]: ").strip() or existing.zone
+        raw_tariff_id = input(f"Новий ID тарифу [{existing.tariff_id}]: ").strip()
+
+        try:
+            new_tariff_id = int(raw_tariff_id) if raw_tariff_id else existing.tariff_id
+        except ValueError:
+            print("Помилка: ID тарифу має бути цілим числом.")
+            return
+
+        if existing.status == "occupied" and new_tariff_id != existing.tariff_id:
+            print("Помилка: не можна змінювати тариф для зайнятого місця.")
+            return
+
+        if self.db.get_tariff_by_id(new_tariff_id) is None:
+            print(f"Помилка: тариф з ID {new_tariff_id} не існує.")
+            return
+
+        updated = ParkingSpot(
+            id=existing.id,
+            spot_code=new_code,
+            zone=new_zone,
+            tariff_id=new_tariff_id,
+            status=existing.status,
+        )
+        try:
+            if self.db.update_spot(updated):
+                print(f"Оновлено: {self.db.get_spot_by_id(existing.id)}")
+        except sqlite3.IntegrityError:
+            print("Помилка: місце з таким кодом вже існує.")
+
+    def _delete_spot(self) -> None:
+        spot_id = self._read_int("Введіть ID паркувального місця для видалення: ")
+        if spot_id is None:
+            return
+        existing = self.db.get_spot_by_id(spot_id)
+        if existing is None:
+            print(f"Паркувальне місце з ID {spot_id} не знайдено.")
+            return
+
+        if existing.status != "free":
+            print(f"Відмова: видалити можна лише вільне місце (поточний статус: {existing.status}).")
+            return
+
+        print(f"Знайдено: {existing}")
+        if not self._confirm_action("Підтвердити видалення паркувального місця?"):
+            print("Видалення скасовано.")
+            return
+
+        try:
+            if self.db.delete_spot(spot_id):
+                print(f"Паркувальне місце з ID {spot_id} видалено.")
+        except sqlite3.IntegrityError:
+            print("Відмова: неможливо видалити місце, оскільки з ним пов'язані сесії паркування.")
+
+    def _edit_vehicle(self) -> None:
+        vehicle_id = self._read_int("Введіть ID автомобіля для редагування: ")
+        if vehicle_id is None:
+            return
+        existing = self.db.get_vehicle_by_id(vehicle_id)
+        if existing is None:
+            print(f"Автомобіль з ID {vehicle_id} не знайдено.")
+            return
+
+        print(f"Поточний запис: {existing}")
+        plate = input(f"Новий номер [{existing.plate_number}]: ").strip() or existing.plate_number
+        model = input(f"Нова марка/модель [{existing.model}]: ").strip() or existing.model
+        contact = input(f"Новий контакт [{existing.owner_contact}]: ").strip() or existing.owner_contact
+
+        updated = Vehicle(
+            id=existing.id,
+            plate_number=plate,
+            model=model,
+            owner_contact=contact,
+        )
+        if not updated.validate():
+            print("Помилка: усі поля автомобіля мають бути заповнені.")
+            return
+
+        try:
+            if self.db.update_vehicle(updated):
+                print(f"Оновлено: {self.db.get_vehicle_by_id(existing.id)}")
+        except sqlite3.IntegrityError:
+            print("Помилка: автомобіль з таким номером вже зареєстровано.")
+
+    def _delete_vehicle(self) -> None:
+        vehicle_id = self._read_int("Введіть ID автомобіля для видалення: ")
+        if vehicle_id is None:
+            return
+        existing = self.db.get_vehicle_by_id(vehicle_id)
+        if existing is None:
+            print(f"Автомобіль з ID {vehicle_id} не знайдено.")
+            return
+
+        print(f"Знайдено: {existing}")
+        if not self._confirm_action("Підтвердити видалення автомобіля?"):
+            print("Видалення скасовано.")
+            return
+
+        try:
+            if self.db.delete_vehicle(vehicle_id):
+                print(f"Автомобіль з ID {vehicle_id} видалено.")
+        except sqlite3.IntegrityError:
+            print("Відмова: неможливо видалити автомобіль, оскільки за ним закріплені сесії паркування.")
+
     def start_parking_session(self) -> None:
         print(STUB_MESSAGE)
 
@@ -136,7 +346,4 @@ class ParkingService:
         print(STUB_MESSAGE)
 
     def manage_spot_status(self) -> None:
-        print(STUB_MESSAGE)
-
-    def edit_or_delete_record(self) -> None:
         print(STUB_MESSAGE)
