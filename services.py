@@ -133,7 +133,7 @@ class ParkingService:
             for v in vehicles:
                 print(f"  {v}")
 
-        print("\nСесії паркування:")
+        print("\nІсторія та список сесій паркування:")
         if not sessions:
             print("  Список сесій паркування порожній.")
         else:
@@ -211,6 +211,69 @@ class ParkingService:
             print(f"Відмова: {err}")
         except sqlite3.IntegrityError as err:
             print(f"Помилка цілісності даних: {err}")
+
+    def finish_parking_session(self) -> None:
+        print("\n--- Завершення або скасування сесії паркування ---")
+        sessions = self.db.get_all_sessions()
+        if not sessions:
+            print("У базі даних немає сесій паркування.")
+            return
+
+        print("Усі сесії паркування:")
+        for sess in sessions:
+            print(
+                f"  ID {sess.id}: місце_ID={sess.spot_id}, авто_ID={sess.vehicle_id}, "
+                f"початок={sess.start_time}, кінець={sess.end_time}, сума={sess.total_cost:.2f}, статус={sess.status}"
+            )
+
+        print("\n1. Завершити активну сесію та розрахувати вартість")
+        print("2. Скасувати активну сесію")
+        mode = input("Оберіть дію: ").strip()
+        if mode not in ("1", "2"):
+            print("Невірний вибір дії.")
+            return
+
+        session_id = self._read_int("Введіть ID сесії: ")
+        if session_id is None:
+            return
+
+        existing = self.db.get_session_by_id(session_id)
+        if existing is None:
+            print(f"Відмова: сесію з ID {session_id} не знайдено.")
+            return
+
+        if existing.status != "active":
+            print(
+                f"Відмова: операцію неможливо виконати, оскільки сесія з ID {session_id} "
+                f"уже має статус '{existing.status}'."
+            )
+            return
+
+        if mode == "1":
+            try:
+                completed_session, elapsed_min, cost = self.db.finish_parking_session_tx(
+                    session_id,
+                    end_time=datetime.now(),
+                )
+                freed_spot = self.db.get_spot_by_id(completed_session.spot_id)
+                print("Сесію паркування успішно завершено!")
+                print(f"  Тривалість: {elapsed_min} хв | Вартість до сплати: {cost:.2f} грн")
+                print(f"  Оновлена сесія: {completed_session}")
+                print(f"  Оновлене місце: {freed_spot}")
+            except ValueError as err:
+                print(f"Відмова: {err}")
+        else:
+            if not self._confirm_action(f"Підтвердити скасування активної сесії ID {session_id}?"):
+                print("Скасування відхилено користувачем.")
+                return
+            try:
+                cancelled_session = self.db.cancel_parking_session_tx(session_id)
+                freed_spot = self.db.get_spot_by_id(cancelled_session.spot_id)
+                print("Активну сесію скасовано (вартість 0.00 грн).")
+                print(f"  Оновлена сесія: {cancelled_session}")
+                print(f"  Оновлене місце: {freed_spot}")
+            except ValueError as err:
+                print(f"Відмова: {err}")
 
     def edit_or_delete_record(self) -> None:
         print("\n--- Редагування або видалення запису ---")
@@ -411,9 +474,6 @@ class ParkingService:
                 print(f"Автомобіль з ID {vehicle_id} видалено.")
         except sqlite3.IntegrityError:
             print("Відмова: неможливо видалити автомобіль, оскільки за ним закріплені сесії паркування.")
-
-    def finish_parking_session(self) -> None:
-        print(STUB_MESSAGE)
 
     def manage_spot_status(self) -> None:
         print(STUB_MESSAGE)

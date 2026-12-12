@@ -1,4 +1,5 @@
 from datetime import datetime
+import math
 import sqlite3
 from pathlib import Path
 from models import ParkingSession, ParkingSpot, TariffRule, Vehicle
@@ -79,7 +80,6 @@ class DatabaseManager:
         with self.get_connection() as conn:
             conn.executescript(SCHEMA_SQL)
             conn.commit()
-
 
     def insert_tariff(self, tariff: TariffRule) -> TariffRule:
         sql = """
@@ -295,6 +295,26 @@ class DatabaseManager:
             for row in rows
         ]
 
+    def get_session_by_id(self, session_id: int) -> ParkingSession | None:
+        sql = """
+        SELECT id, spot_id, vehicle_id, start_time, end_time, total_cost, status
+        FROM parking_sessions
+        WHERE id = ?
+        """
+        with self.get_connection() as conn:
+            row = conn.execute(sql, (session_id,)).fetchone()
+        if row is None:
+            return None
+        return ParkingSession(
+            id=row["id"],
+            spot_id=row["spot_id"],
+            vehicle_id=row["vehicle_id"],
+            start_time=_parse_dt(row["start_time"]),
+            end_time=_parse_dt(row["end_time"]),
+            total_cost=row["total_cost"],
+            status=row["status"],
+        )
+
     def has_active_session_for_spot(self, spot_id: int) -> bool:
         sql = "SELECT 1 FROM parking_sessions WHERE spot_id = ? AND status = 'active' LIMIT 1"
         with self.get_connection() as conn:
@@ -368,6 +388,138 @@ class DatabaseManager:
             session.id = int(cursor.lastrowid)
             session.status = "active"
             return session
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def finish_parking_session_tx(
+        self,
+        session_id: int,
+        end_time: datetime | None = None,
+    ) -> tuple[ParkingSession, int, float]:
+        """Завершує активну сесію, розраховує вартість та звільняє місце ('free') в одній транзакції."""
+        conn = self.get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                """
+                SELECT s.id, s.spot_id, s.vehicle_id, s.start_time, s.end_time, s.total_cost, s.status,
+                       t.hourly_rate, t.min_minutes
+                FROM parking_sessions s
+                JOIN parking_spots p ON p.id = s.spot_id
+                JOIN tariffs t ON t.id = p.tariff_id
+                WHERE s.id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+
+            if row is None:
+                raise ValueError(f"Сесію з ID {session_id} не знайдено.")
+            if row["status"] == "completed":
+                raise ValueError(f"Сесію з ID {session_id} уже завершено (повторне завершення заборонено).")
+            if row["status"] != "active":
+                raise ValueError(
+                    f"Сесію з ID {session_id} неможливо завершити (поточний статус: {row['status']})."
+                )
+
+            start_dt = _parse_dt(row["start_time"]) or datetime.now()
+            end_dt = end_time or datetime.now()
+            if end_dt < start_dt:
+                raise ValueError("Час завершення сесії не може бути меншим за час початку.")
+
+            elapsed_minutes = max(1, math.ceil((end_dt - start_dt).total_seconds() / 60))
+            billable_minutes = max(elapsed_minutes, int(row["min_minutes"]))
+            billable_hours = math.ceil(billable_minutes / 60)
+            total_cost = round(billable_hours * float(row["hourly_rate"]), 2)
+
+            end_time_str = _format_dt(end_dt)
+            conn.execute(
+                """
+                UPDATE parking_sessions
+                SET end_time = ?, total_cost = ?, status = 'completed'
+                WHERE id = ? AND status = 'active'
+                """,
+                (end_time_str, total_cost, session_id),
+            )
+            conn.execute(
+                """
+                UPDATE parking_spots
+                SET status = 'free'
+                WHERE id = ?
+                """,
+                (row["spot_id"],),
+            )
+            conn.commit()
+
+            updated_session = ParkingSession(
+                id=int(row["id"]),
+                spot_id=int(row["spot_id"]),
+                vehicle_id=int(row["vehicle_id"]),
+                start_time=start_dt,
+                end_time=end_dt,
+                total_cost=total_cost,
+                status="completed",
+            )
+            return updated_session, elapsed_minutes, total_cost
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def cancel_parking_session_tx(self, session_id: int) -> ParkingSession:
+        """Скасовує активну сесію за бізнес-правилами та повертає місце у статус 'free' в одній транзакції."""
+        conn = self.get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                """
+                SELECT id, spot_id, vehicle_id, start_time, end_time, total_cost, status
+                FROM parking_sessions
+                WHERE id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+
+            if row is None:
+                raise ValueError(f"Сесію з ID {session_id} не знайдено.")
+            if row["status"] == "completed":
+                raise ValueError(f"Сесію з ID {session_id} уже завершено — скасування неможливе.")
+            if row["status"] == "cancelled":
+                raise ValueError(f"Сесію з ID {session_id} уже скасовано (повторна дія заборонена).")
+
+            end_dt = datetime.now()
+            end_time_str = _format_dt(end_dt)
+
+            conn.execute(
+                """
+                UPDATE parking_sessions
+                SET end_time = ?, total_cost = 0.0, status = 'cancelled'
+                WHERE id = ? AND status = 'active'
+                """,
+                (end_time_str, session_id),
+            )
+            conn.execute(
+                """
+                UPDATE parking_spots
+                SET status = 'free'
+                WHERE id = ?
+                """,
+                (row["spot_id"],),
+            )
+            conn.commit()
+
+            return ParkingSession(
+                id=int(row["id"]),
+                spot_id=int(row["spot_id"]),
+                vehicle_id=int(row["vehicle_id"]),
+                start_time=_parse_dt(row["start_time"]),
+                end_time=end_dt,
+                total_cost=0.0,
+                status="cancelled",
+            )
         except Exception:
             conn.rollback()
             raise
