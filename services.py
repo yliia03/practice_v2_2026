@@ -1,13 +1,12 @@
 from datetime import datetime
 import sqlite3
-from database import DatabaseManager
+from database import ALLOWED_SPOT_TRANSITIONS, DatabaseManager
 from models import ParkingSession, ParkingSpot, TariffRule, Vehicle
 
 STUB_MESSAGE = "Функція буде реалізована пізніше."
 
 
 class ParkingService:
-
     def __init__(self, db_manager: DatabaseManager | None = None) -> None:
         self.db = db_manager or DatabaseManager()
 
@@ -177,7 +176,7 @@ class ParkingService:
             print(f"Відмова: автомобіль з ID {vehicle_id} не знайдено.")
             return
 
-        if not spot.is_available():
+        if spot.status not in ("free", "reserved"):
             print(f"Відмова: місце {spot.spot_code} недоступне для початку сесії (статус: {spot.status}).")
             return
 
@@ -274,6 +273,50 @@ class ParkingService:
                 print(f"  Оновлене місце: {freed_spot}")
             except ValueError as err:
                 print(f"Відмова: {err}")
+
+    def manage_spot_status(self) -> None:
+        print("\n--- Керування станами паркувального місця ---")
+        spots = self.db.get_all_spots()
+        if not spots:
+            print("Список паркувальних місць порожній.")
+            return
+
+        for s in spots:
+            allowed = sorted(ALLOWED_SPOT_TRANSITIONS.get(s.status, set()))
+            print(f"  ID {s.id}: код={s.spot_code}, зона={s.zone}, поточний стан={s.status} | дозволені переходи -> {allowed}")
+
+        spot_id = self._read_int("\nВведіть ID паркувального місця: ")
+        if spot_id is None:
+            return
+
+        spot = self.db.get_spot_by_id(spot_id)
+        if spot is None:
+            print(f"Відмова: паркувальне місце з ID {spot_id} не знайдено.")
+            return
+
+        print("\nОберіть новий стан:")
+        print("1. free (вільне)")
+        print("2. reserved (заброньоване)")
+        print("3. occupied (зайняте)")
+        print("4. maintenance (на обслуговуванні)")
+        status_map = {
+            "1": "free",
+            "2": "reserved",
+            "3": "occupied",
+            "4": "maintenance",
+        }
+        choice = input("Ваш вибір: ").strip()
+        target_status = status_map.get(choice)
+        if target_status is None:
+            print("Помилка: оберіть коректний пункт (1-4).")
+            return
+
+        try:
+            updated_spot = self.db.change_spot_status_tx(spot_id, target_status)
+            print(f"Стан місця {updated_spot.spot_code} успішно змінено: '{spot.status}' -> '{updated_spot.status}'.")
+            print(f"  Оновлений запис у SQLite: {updated_spot}")
+        except ValueError as err:
+            print(f"Відмова: {err}")
 
     def edit_or_delete_record(self) -> None:
         print("\n--- Редагування або видалення запису ---")
@@ -474,6 +517,3 @@ class ParkingService:
                 print(f"Автомобіль з ID {vehicle_id} видалено.")
         except sqlite3.IntegrityError:
             print("Відмова: неможливо видалити автомобіль, оскільки за ним закріплені сесії паркування.")
-
-    def manage_spot_status(self) -> None:
-        print(STUB_MESSAGE)

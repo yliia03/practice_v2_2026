@@ -6,6 +6,13 @@ from models import ParkingSession, ParkingSpot, TariffRule, Vehicle
 
 DB_PATH = Path("parking.db")
 
+ALLOWED_SPOT_TRANSITIONS: dict[str, set[str]] = {
+    "free": {"reserved", "occupied", "maintenance"},
+    "reserved": {"free", "occupied", "maintenance"},
+    "occupied": {"free"},
+    "maintenance": {"free"},
+}
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tariffs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -20,7 +27,7 @@ CREATE TABLE IF NOT EXISTS parking_spots (
     spot_code TEXT NOT NULL UNIQUE,
     zone TEXT NOT NULL,
     tariff_id INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'free' CHECK (status IN ('free', 'occupied', 'maintenance')),
+    status TEXT NOT NULL DEFAULT 'free' CHECK (status IN ('free', 'reserved', 'occupied', 'maintenance')),
     FOREIGN KEY (tariff_id) REFERENCES tariffs(id) ON DELETE RESTRICT
 );
 
@@ -79,7 +86,33 @@ class DatabaseManager:
     def init_schema(self) -> None:
         with self.get_connection() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Якщо таблиця parking_spots уже існувала зі старим CHECK, м'яко оновлюємо обмеження
+            cols = conn.execute("PRAGMA table_info(parking_spots)").fetchall()
+            if cols:
+                sql_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='parking_spots'"
+                ).fetchone()
+                if sql_row and "'reserved'" not in (sql_row["sql"] or ""):
+                    conn.executescript(
+                        """
+                        PRAGMA foreign_keys = OFF;
+                        CREATE TABLE parking_spots_new (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            spot_code TEXT NOT NULL UNIQUE,
+                            zone TEXT NOT NULL,
+                            tariff_id INTEGER NOT NULL,
+                            status TEXT NOT NULL DEFAULT 'free' CHECK (status IN ('free', 'reserved', 'occupied', 'maintenance')),
+                            FOREIGN KEY (tariff_id) REFERENCES tariffs(id) ON DELETE RESTRICT
+                        );
+                        INSERT INTO parking_spots_new (id, spot_code, zone, tariff_id, status)
+                        SELECT id, spot_code, zone, tariff_id, status FROM parking_spots;
+                        DROP TABLE parking_spots;
+                        ALTER TABLE parking_spots_new RENAME TO parking_spots;
+                        PRAGMA foreign_keys = ON;
+                        """
+                    )
             conn.commit()
+
 
     def insert_tariff(self, tariff: TariffRule) -> TariffRule:
         sql = """
@@ -211,6 +244,63 @@ class DatabaseManager:
             conn.commit()
             return cursor.rowcount > 0
 
+    def change_spot_status_tx(self, spot_id: int, new_status: str) -> ParkingSpot:
+        """Перевіряє дозволеність переходу стану та зберігає новий статус у SQLite."""
+        valid_statuses = set(ALLOWED_SPOT_TRANSITIONS.keys())
+        if new_status not in valid_statuses:
+            raise ValueError(f"Невідомий стан '{new_status}'. Доступні: {sorted(valid_statuses)}.")
+
+        conn = self.get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                "SELECT id, spot_code, zone, tariff_id, status FROM parking_spots WHERE id = ?",
+                (spot_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Паркувальне місце з ID {spot_id} не знайдено.")
+
+            current_status = str(row["status"])
+            if current_status == new_status:
+                raise ValueError(f"Місце {row['spot_code']} уже перебуває у стані '{current_status}'.")
+
+            allowed_targets = ALLOWED_SPOT_TRANSITIONS.get(current_status, set())
+            if new_status not in allowed_targets:
+                raise ValueError(
+                    f"Заборонений перехід стану для місця {row['spot_code']}: "
+                    f"'{current_status}' -> '{new_status}'."
+                )
+
+            if current_status == "occupied" and new_status == "free":
+                active_sess = conn.execute(
+                    "SELECT 1 FROM parking_sessions WHERE spot_id = ? AND status = 'active' LIMIT 1",
+                    (spot_id,),
+                ).fetchone()
+                if active_sess is not None:
+                    raise ValueError(
+                        f"Неможливо вручну перевести місце {row['spot_code']} у 'free', "
+                        "поки є активна сесія. Спочатку завершіть або скасуйте сесію (пункт 5)."
+                    )
+
+            conn.execute(
+                "UPDATE parking_spots SET status = ? WHERE id = ?",
+                (new_status, spot_id),
+            )
+            conn.commit()
+
+            return ParkingSpot(
+                id=int(row["id"]),
+                spot_code=str(row["spot_code"]),
+                zone=str(row["zone"]),
+                tariff_id=int(row["tariff_id"]),
+                status=new_status,
+            )
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
 
     def insert_vehicle(self, vehicle: Vehicle) -> Vehicle:
         sql = """
@@ -334,7 +424,7 @@ class DatabaseManager:
         update_spot_sql = """
         UPDATE parking_spots
         SET status = 'occupied'
-        WHERE id = ? AND status = 'free'
+        WHERE id = ? AND status IN ('free', 'reserved')
         """
         conn = self.get_connection()
         try:
@@ -345,9 +435,9 @@ class DatabaseManager:
             ).fetchone()
             if spot_row is None:
                 raise ValueError(f"Паркувальне місце з ID {session.spot_id} не знайдено.")
-            if spot_row["status"] != "free":
+            if spot_row["status"] not in ("free", "reserved"):
                 raise ValueError(
-                    f"Місце з ID {session.spot_id} недоступне (поточний статус: {spot_row['status']})."
+                    f"Місце з ID {session.spot_id} недоступне для початку сесії (поточний стан: {spot_row['status']})."
                 )
 
             active_spot = conn.execute(
@@ -380,7 +470,7 @@ class DatabaseManager:
             )
             spot_updated = conn.execute(update_spot_sql, (session.spot_id,))
             if spot_updated.rowcount != 1:
-                raise RuntimeError("Не вдалося оновити статус паркувального місця на 'occupied'.")
+                raise RuntimeError("Не вдалося оновити стан паркувального місця на 'occupied'.")
 
             conn.commit()
             if cursor.lastrowid is None:

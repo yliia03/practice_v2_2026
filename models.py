@@ -1,10 +1,9 @@
+from dataclasses import dataclass
 from datetime import datetime
 import math
 
 
 class TariffRule:
-    
-
     def __init__(
         self,
         id: int,
@@ -46,9 +45,8 @@ class TariffRule:
 
 
 class ParkingSpot:
-    """Паркувальне місце та керування його станом."""
 
-    ALLOWED_STATUSES = ("free", "occupied", "maintenance")
+    ALLOWED_STATUSES = ("free", "reserved", "occupied", "maintenance")
 
     def __init__(
         self,
@@ -67,16 +65,21 @@ class ParkingSpot:
         self.status = status
 
     def is_available(self) -> bool:
-        return self.status == "free"
+        return self.status in ("free", "reserved")
+
+    def reserve(self) -> None:
+        if self.status not in ("free", "reserved"):
+            raise ValueError(f"Місце {self.spot_code} неможливо забронювати (статус: {self.status}).")
+        self.status = "reserved"
 
     def occupy(self) -> None:
-        if self.status != "free":
+        if self.status not in ("free", "reserved"):
             raise ValueError(f"Місце {self.spot_code} недоступне для зайняття (статус: {self.status}).")
         self.status = "occupied"
 
     def release(self) -> None:
-        if self.status != "occupied":
-            raise ValueError(f"Місце {self.spot_code} не зайняте (статус: {self.status}).")
+        if self.status not in ("occupied", "reserved"):
+            raise ValueError(f"Місце {self.spot_code} не зайняте і не заброньоване (статус: {self.status}).")
         self.status = "free"
 
     def set_maintenance(self, enabled: bool) -> None:
@@ -96,7 +99,6 @@ class ParkingSpot:
 
 
 class Vehicle:
-    """Транспортний засіб, зареєстрований у системі."""
 
     def __init__(
         self,
@@ -132,36 +134,32 @@ class Vehicle:
         )
 
 
+@dataclass
 class ParkingSession:
-    """Сесія паркування автомобіля на конкретному місці."""
+    id: int
+    spot_id: int
+    vehicle_id: int
+    start_time: datetime | None = None
+    end_time: datetime | None = None
+    total_cost: float = 0.0
+    status: str = "active"
 
-    def __init__(
-        self,
-        id: int,
-        spot_id: int,
-        vehicle_id: int,
-        start_time: datetime | None = None,
-        end_time: datetime | None = None,
-        total_cost: float = 0.0,
-        status: str = "active",
-    ) -> None:
-        self.id = id
-        self.spot_id = spot_id
-        self.vehicle_id = vehicle_id
-        self.start_time = start_time or datetime.now()
-        self.end_time = end_time
-        self.total_cost = float(total_cost)
-        self.status = status
+    def __post_init__(self) -> None:
+        if self.start_time is None:
+            self.start_time = datetime.now()
+        self.total_cost = float(self.total_cost)
 
     def get_duration_minutes(self, current_time: datetime | None = None) -> int:
+        start_dt = self.start_time or datetime.now()
         reference_time = self.end_time if self.end_time is not None else (current_time or datetime.now())
-        delta_seconds = max(0.0, (reference_time - self.start_time).total_seconds())
+        delta_seconds = max(0.0, (reference_time - start_dt).total_seconds())
         return int(delta_seconds // 60)
 
     def complete(self, end_time: datetime, tariff: TariffRule) -> float:
         if self.status != "active":
             raise ValueError("Завершити можна лише активну сесію.")
-        if end_time < self.start_time:
+        start_dt = self.start_time or end_time
+        if end_time < start_dt:
             raise ValueError("Час завершення не може бути раніше часу початку сесії.")
         self.end_time = end_time
         duration = self.get_duration_minutes()
@@ -177,7 +175,7 @@ class ParkingSession:
         self.status = "cancelled"
 
     def __str__(self) -> str:
-        end_str = self.end_time.strftime("%Y-%m-%d %H:%M") if self.end_time else "active"
+        end_str = self.end_time.strftime("%Y-%m-%d %H:%M") if isinstance(self.end_time, datetime) else self.status
         return (
             f"ParkingSession(id={self.id}, spot_id={self.spot_id}, vehicle_id={self.vehicle_id}, "
             f"status='{self.status}', cost={self.total_cost:.2f}, end={end_str})"
