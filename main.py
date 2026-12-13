@@ -11,6 +11,7 @@ def print_menu() -> None:
     print("6. Переглянути місця та сесії")
     print("7. Змінити статус паркувального місця")
     print("8. Редагувати або видалити запис")
+    print("9. Пошук, фільтрація та сортування місць")
     print("0. Вихід")
 
 
@@ -26,6 +27,7 @@ def main() -> None:
         "6": service.list_spots_and_sessions,
         "7": service.manage_spot_status,
         "8": service.edit_or_delete_record,
+        "9": service.search_filter_sort_spots,
     }
 
     while True:

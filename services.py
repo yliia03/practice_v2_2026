@@ -199,6 +199,75 @@ class ParkingService:
             for sess in sessions:
                 print(f"  {sess}")
 
+    def search_filter_sort_spots(self) -> None:
+        print("\n--- Пошук, фільтрація та сортування паркувальних місць ---")
+        search_text = input("Пошук за кодом або зоною (Enter — пропустити): ").strip() or None
+        zone = input("Фільтр за зоною (Enter — пропустити): ").strip() or None
+
+        print("\nФільтр за статусом:")
+        print("0. Усі статуси")
+        print("1. free")
+        print("2. reserved")
+        print("3. occupied")
+        print("4. maintenance")
+        status_choice = input("Оберіть статус [0]: ").strip() or "0"
+        status_map = {
+            "0": None,
+            "1": "free",
+            "2": "reserved",
+            "3": "occupied",
+            "4": "maintenance",
+        }
+        if status_choice not in status_map:
+            print("Помилка валідації: оберіть коректний пункт статусу (0-4).")
+            return
+        status = status_map[status_choice]
+
+        print("\nПоле сортування:")
+        print("1. id")
+        print("2. spot_code (код місця)")
+        print("3. zone (зона)")
+        print("4. status (статус)")
+        print("5. tariff_id (ID тарифу)")
+        sort_choice = input("Оберіть поле сортування [1]: ").strip() or "1"
+        sort_map = {
+            "1": "id",
+            "2": "spot_code",
+            "3": "zone",
+            "4": "status",
+            "5": "tariff_id",
+        }
+        if sort_choice not in sort_map:
+            print("Помилка валідації: оберіть коректне поле сортування (1-5).")
+            return
+        sort_by = sort_map[sort_choice]
+
+        order_choice = input("Напрямок сортування (1 — за зростанням ASC, 2 — за спаданням DESC) [1]: ").strip() or "1"
+        if order_choice not in ("1", "2"):
+            print("Помилка валідації: оберіть 1 (ASC) або 2 (DESC).")
+            return
+        descending = order_choice == "2"
+
+        try:
+            results = self.db.search_and_filter_spots(
+                search_text=search_text,
+                zone=zone,
+                status=status,
+                sort_by=sort_by,
+                descending=descending,
+            )
+        except sqlite3.Error as err:
+            print(f"Помилка бази даних SQLite під час пошуку: {err}")
+            return
+
+        if not results:
+            print("\nЗбігів за заданими умовами пошуку та фільтрації не знайдено.")
+            return
+
+        print(f"\nЗнайдено записів: {len(results)}")
+        for spot in results:
+            print(f"  {spot}")
+
     def start_parking_session(self) -> None:
         print("\n--- Початок сесії паркування ---")
         spots = self.db.get_all_spots()
