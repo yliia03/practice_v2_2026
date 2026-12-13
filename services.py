@@ -2,12 +2,54 @@ from datetime import datetime
 import sqlite3
 from database import ALLOWED_SPOT_TRANSITIONS, DatabaseManager
 from models import ParkingSession, ParkingSpot, TariffRule, Vehicle
+from strategies import (
+    DiscountedRateStrategy,
+    HourlyStandardStrategy,
+    MinimumFirstHourStrategy,
+    TariffCalculator,
+    TariffStrategy,
+)
 
 
 class ParkingService:
 
-    def __init__(self, db_manager: DatabaseManager | None = None) -> None:
+    def __init__(
+        self,
+        db_manager: DatabaseManager | None = None,
+        tariff_strategy: TariffStrategy | None = None,
+    ) -> None:
         self.db = db_manager or DatabaseManager()
+        self.tariff_calculator = TariffCalculator(
+            tariff_strategy or HourlyStandardStrategy()
+        )
+
+    def set_tariff_strategy(self, strategy: TariffStrategy) -> None:
+        self.tariff_calculator.set_strategy(strategy)
+
+    def _resolve_strategy_for_tariff(self, tariff: TariffRule | None) -> TariffStrategy:
+        if tariff is None:
+            return HourlyStandardStrategy()
+
+        name_lower = (tariff.name or "").lower()
+        desc_lower = (tariff.description or "").lower()
+
+        if "знижк" in name_lower or "пільг" in name_lower or "знижк" in desc_lower or "пільг" in desc_lower:
+            return DiscountedRateStrategy(discount_percent=20.0)
+
+        if tariff.min_minutes and tariff.min_minutes > 0:
+            return MinimumFirstHourStrategy(min_minutes=tariff.min_minutes)
+
+        return HourlyStandardStrategy()
+
+    def calculate_fee_with_strategy(
+        self,
+        duration_minutes: int,
+        hourly_rate: float,
+        tariff: TariffRule | None = None,
+    ) -> float:
+        strategy = self._resolve_strategy_for_tariff(tariff)
+        self.set_tariff_strategy(strategy)
+        return self.tariff_calculator.calculate(duration_minutes, hourly_rate)
 
     def _read_int(self, prompt: str, min_value: int | None = None, max_value: int | None = None) -> int | None:
         raw = input(prompt).strip()
@@ -380,13 +422,24 @@ class ParkingService:
 
         if mode == "1":
             try:
+                end_dt = datetime.now()
                 completed_session, elapsed_min, cost = self.db.finish_parking_session_tx(
                     session_id,
-                    end_time=datetime.now(),
+                    end_time=end_dt,
+                )
+                spot = self.db.get_spot_by_id(completed_session.spot_id)
+                tariff = self.db.get_tariff_by_id(spot.tariff_id) if spot else None
+                strategy_cost = (
+                    self.calculate_fee_with_strategy(elapsed_min, tariff.hourly_rate, tariff)
+                    if tariff is not None
+                    else cost
                 )
                 freed_spot = self.db.get_spot_by_id(completed_session.spot_id)
                 print("Сесію паркування успішно завершено!")
-                print(f"  Тривалість: {elapsed_min} хв | Вартість до сплати: {cost:.2f} грн")
+                print(
+                    f"  Тривалість: {elapsed_min} хв | Вартість (БД): {cost:.2f} грн | "
+                    f"Стратегія ({type(self.tariff_calculator._strategy).__name__}): {strategy_cost:.2f} грн"
+                )
                 print(f"  Оновлена сесія: {completed_session}")
                 print(f"  Оновлене місце: {freed_spot}")
             except ValueError as err:
