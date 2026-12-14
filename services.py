@@ -56,6 +56,23 @@ class ParkingService:
         self.set_tariff_strategy(strategy)
         return self.tariff_calculator.calculate(duration_minutes, hourly_rate)
 
+    @staticmethod
+    def _normalize_query_text(text: str) -> str:
+        translit_map = str.maketrans({
+            "a": "а",
+            "c": "с",
+            "e": "е",
+            "h": "н",
+            "i": "і",
+            "k": "к",
+            "m": "м",
+            "o": "о",
+            "p": "р",
+            "t": "т",
+            "x": "х",
+        })
+        return " ".join(text.strip().lower().translate(translit_map).split())
+
     def _execute_db_operation(
         self,
         action: Callable[[], T],
@@ -360,8 +377,8 @@ class ParkingService:
 
         results = self._execute_db_operation(
             lambda: self.db.search_and_filter_spots(
-                search_text=search_text,
-                zone=zone,
+                search_text=None,
+                zone=None,
                 status=status,
                 sort_by=sort_by,
                 descending=descending,
@@ -370,6 +387,21 @@ class ParkingService:
         )
         if results is None:
             return
+
+        if search_text:
+            q = self._normalize_query_text(search_text)
+            results = [
+                spot for spot in results
+                if q in self._normalize_query_text(spot.spot_code)
+                or q in self._normalize_query_text(spot.zone)
+            ]
+
+        if zone:
+            z = self._normalize_query_text(zone)
+            results = [
+                spot for spot in results
+                if z in self._normalize_query_text(spot.zone)
+            ]
 
         if not results:
             print("\nЗбігів за заданими умовами пошуку та фільтрації не знайдено.")
@@ -654,6 +686,15 @@ class ParkingService:
         existing = self.db.get_tariff_by_id(tariff_id)
         if existing is None:
             print(f"Відмова: тариф з ID {tariff_id} не знайдено.")
+            return
+
+        linked_spots = [s for s in self.db.get_all_spots() if s.tariff_id == tariff_id]
+        if linked_spots:
+            codes = ", ".join(s.spot_code for s in linked_spots)
+            print(
+                f"Відмова: неможливо видалити тариф '{existing.name}' (ID {tariff_id}), "
+                f"бо до нього прив'язані місця: {codes}."
+            )
             return
 
         print(f"Знайдено: {existing}")
