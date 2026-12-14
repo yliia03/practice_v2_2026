@@ -1,5 +1,8 @@
+from collections.abc import Callable
 from datetime import datetime
 import sqlite3
+from typing import TypeVar
+
 from database import ALLOWED_SPOT_TRANSITIONS, DatabaseManager
 from models import ParkingSession, ParkingSpot, TariffRule, Vehicle
 from strategies import (
@@ -9,6 +12,8 @@ from strategies import (
     TariffCalculator,
     TariffStrategy,
 )
+
+T = TypeVar("T")
 
 
 class ParkingService:
@@ -51,6 +56,24 @@ class ParkingService:
         self.set_tariff_strategy(strategy)
         return self.tariff_calculator.calculate(duration_minutes, hourly_rate)
 
+    def _execute_db_operation(
+        self,
+        action: Callable[[], T],
+        *,
+        error_prefix: str = "Помилка",
+        integrity_message: str | None = None,
+    ) -> T | None:
+        try:
+            return action()
+        except ValueError as err:
+            print(f"{error_prefix}: {err}")
+        except sqlite3.IntegrityError as err:
+            details = integrity_message or str(err)
+            print(f"Помилка обмеження SQLite: {details}")
+        except sqlite3.Error as err:
+            print(f"Помилка бази даних SQLite: {err}")
+        return None
+
     def _read_int(self, prompt: str, min_value: int | None = None, max_value: int | None = None) -> int | None:
         raw = input(prompt).strip()
         if not raw:
@@ -60,6 +83,30 @@ class ParkingService:
             value = int(raw)
         except ValueError:
             print(f"Помилка валідації: '{raw}' не є коректним цілим числом.")
+            return None
+
+        if min_value is not None and value < min_value:
+            print(f"Помилка діапазону: значення має бути не меншим за {min_value}.")
+            return None
+        if max_value is not None and value > max_value:
+            print(f"Помилка діапазону: значення має бути не більшим за {max_value}.")
+            return None
+        return value
+
+    def _read_optional_int(
+        self,
+        prompt: str,
+        default: int,
+        min_value: int | None = None,
+        max_value: int | None = None,
+    ) -> int | None:
+        raw = input(prompt).strip()
+        if not raw:
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            print("Помилка валідації: очікується коректне ціле число.")
             return None
 
         if min_value is not None and value < min_value:
@@ -84,6 +131,30 @@ class ParkingService:
             value = float(raw)
         except ValueError:
             print(f"Помилка валідації: '{raw}' не є коректним числом.")
+            return None
+
+        if min_value is not None and value < min_value:
+            print(f"Помилка діапазону: значення має бути не меншим за {min_value}.")
+            return None
+        if max_value is not None and value > max_value:
+            print(f"Помилка діапазону: значення має бути не більшим за {max_value}.")
+            return None
+        return value
+
+    def _read_optional_float(
+        self,
+        prompt: str,
+        default: float,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> float | None:
+        raw = input(prompt).strip().replace(",", ".")
+        if not raw:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            print("Помилка валідації: очікується коректне числове значення.")
             return None
 
         if min_value is not None and value < min_value:
@@ -134,13 +205,12 @@ class ParkingService:
             print("Помилка валідації: перевірте параметри тарифу.")
             return
 
-        try:
-            saved = self.db.insert_tariff(tariff)
+        saved = self._execute_db_operation(
+            lambda: self.db.insert_tariff(tariff),
+            integrity_message=f"тариф '{name}' уже існує або порушено умову.",
+        )
+        if saved is not None:
             print(f"Тариф додано: {saved}")
-        except sqlite3.IntegrityError as err:
-            print(f"Помилка обмеження SQLite (UNIQUE/CHECK): тариф '{name}' уже існує або порушено умову ({err}).")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
 
     def add_parking_spot(self) -> None:
         print("\n--- Додавання паркувального місця ---")
@@ -168,13 +238,12 @@ class ParkingService:
             return
 
         spot = ParkingSpot(id=0, spot_code=spot_code, zone=zone, tariff_id=tariff_id, status="free")
-        try:
-            saved = self.db.insert_spot(spot)
+        saved = self._execute_db_operation(
+            lambda: self.db.insert_spot(spot),
+            integrity_message=f"місце з кодом '{spot.spot_code}' уже існує або порушено зв'язок.",
+        )
+        if saved is not None:
             print(f"Паркувальне місце додано: {saved}")
-        except sqlite3.IntegrityError as err:
-            print(f"Помилка обмеження SQLite: місце з кодом '{spot.spot_code}' уже існує або порушено зв'язок ({err}).")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
 
     def register_vehicle(self) -> None:
         print("\n--- Реєстрація автомобіля ---")
@@ -198,13 +267,12 @@ class ParkingService:
             print("Помилка валідації: усі поля автомобіля є обов'язковими.")
             return
 
-        try:
-            saved = self.db.insert_vehicle(vehicle)
+        saved = self._execute_db_operation(
+            lambda: self.db.insert_vehicle(vehicle),
+            integrity_message=f"автомобіль з номером '{vehicle.plate_number}' уже зареєстровано.",
+        )
+        if saved is not None:
             print(f"Автомобіль зареєстровано: {saved}")
-        except sqlite3.IntegrityError as err:
-            print(f"Помилка обмеження SQLite (UNIQUE): автомобіль з номером '{vehicle.plate_number}' уже зареєстровано ({err}).")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
 
     def list_spots_and_sessions(self) -> None:
         print("\n--- Перегляд даних системи ---")
@@ -290,16 +358,17 @@ class ParkingService:
             return
         descending = order_choice == "2"
 
-        try:
-            results = self.db.search_and_filter_spots(
+        results = self._execute_db_operation(
+            lambda: self.db.search_and_filter_spots(
                 search_text=search_text,
                 zone=zone,
                 status=status,
                 sort_by=sort_by,
                 descending=descending,
-            )
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite під час пошуку: {err}")
+            ),
+            error_prefix="Помилка пошуку",
+        )
+        if results is None:
             return
 
         if not results:
@@ -369,19 +438,16 @@ class ParkingService:
             status="active",
         )
 
-        try:
-            created = self.db.start_parking_session_tx(new_session)
+        created = self._execute_db_operation(
+            lambda: self.db.start_parking_session_tx(new_session),
+            error_prefix="Відмова",
+        )
+        if created is not None:
             updated_spot = self.db.get_spot_by_id(spot.id)
             print("Сесію паркування успішно розпочато!")
             print(f"  Сесія: {created}")
             print(f"  Авто: {vehicle.plate_number} ({vehicle.model})")
             print(f"  Оновлене місце: {updated_spot}")
-        except ValueError as err:
-            print(f"Відмова: {err}")
-        except sqlite3.IntegrityError as err:
-            print(f"Помилка цілісності даних SQLite: {err}")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
 
     def finish_parking_session(self) -> None:
         print("\n--- Завершення або скасування сесії паркування ---")
@@ -421,45 +487,49 @@ class ParkingService:
             return
 
         if mode == "1":
-            try:
-                end_dt = datetime.now()
-                completed_session, elapsed_min, cost = self.db.finish_parking_session_tx(
-                    session_id,
-                    end_time=end_dt,
-                )
-                spot = self.db.get_spot_by_id(completed_session.spot_id)
-                tariff = self.db.get_tariff_by_id(spot.tariff_id) if spot else None
-                strategy_cost = (
-                    self.calculate_fee_with_strategy(elapsed_min, tariff.hourly_rate, tariff)
-                    if tariff is not None
-                    else cost
-                )
+            end_dt = datetime.now()
+            spot = self.db.get_spot_by_id(existing.spot_id)
+            tariff = self.db.get_tariff_by_id(spot.tariff_id) if spot else None
+            start_dt = existing.start_time or end_dt
+            if end_dt < start_dt:
+                print("Відмова: час завершення не може бути раніше часу початку сесії.")
+                return
+
+            elapsed_min = int(max(0.0, (end_dt - start_dt).total_seconds()) // 60)
+            strategy_cost = (
+                self.calculate_fee_with_strategy(elapsed_min, tariff.hourly_rate, tariff)
+                if tariff is not None
+                else 0.0
+            )
+
+            result = self._execute_db_operation(
+                lambda: self.db.finish_parking_session_tx(session_id, end_time=end_dt),
+                error_prefix="Відмова",
+            )
+            if result is not None:
+                completed_session, elapsed_min, db_cost = result
                 freed_spot = self.db.get_spot_by_id(completed_session.spot_id)
                 print("Сесію паркування успішно завершено!")
                 print(
-                    f"  Тривалість: {elapsed_min} хв | Вартість (БД): {cost:.2f} грн | "
+                    f"  Тривалість: {elapsed_min} хв | Вартість (БД): {db_cost:.2f} грн | "
                     f"Стратегія ({type(self.tariff_calculator._strategy).__name__}): {strategy_cost:.2f} грн"
                 )
                 print(f"  Оновлена сесія: {completed_session}")
                 print(f"  Оновлене місце: {freed_spot}")
-            except ValueError as err:
-                print(f"Відмова: {err}")
-            except sqlite3.Error as err:
-                print(f"Помилка бази даних SQLite: {err}")
         else:
             if not self._confirm_action(f"Підтвердити скасування активної сесії ID {session_id}?"):
                 print("Скасування відхилено користувачем.")
                 return
-            try:
-                cancelled_session = self.db.cancel_parking_session_tx(session_id)
+
+            cancelled_session = self._execute_db_operation(
+                lambda: self.db.cancel_parking_session_tx(session_id),
+                error_prefix="Відмова",
+            )
+            if cancelled_session is not None:
                 freed_spot = self.db.get_spot_by_id(cancelled_session.spot_id)
                 print("Активну сесію скасовано (вартість 0.00 грн).")
                 print(f"  Оновлена сесія: {cancelled_session}")
                 print(f"  Оновлене місце: {freed_spot}")
-            except ValueError as err:
-                print(f"Відмова: {err}")
-            except sqlite3.Error as err:
-                print(f"Помилка бази даних SQLite: {err}")
 
     def manage_spot_status(self) -> None:
         print("\n--- Керування станами паркувального місця ---")
@@ -498,14 +568,13 @@ class ParkingService:
             print("Помилка валідації: оберіть коректний пункт (1-4).")
             return
 
-        try:
-            updated_spot = self.db.change_spot_status_tx(spot_id, target_status)
+        updated_spot = self._execute_db_operation(
+            lambda: self.db.change_spot_status_tx(spot_id, target_status),
+            error_prefix="Відмова",
+        )
+        if updated_spot is not None:
             print(f"Стан місця {updated_spot.spot_code} успішно змінено: '{spot.status}' -> '{updated_spot.status}'.")
             print(f"  Оновлений запис у SQLite: {updated_spot}")
-        except ValueError as err:
-            print(f"Відмова: {err}")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
 
     def edit_or_delete_record(self) -> None:
         print("\n--- Редагування або видалення запису ---")
@@ -542,20 +611,23 @@ class ParkingService:
 
         print(f"Поточний запис: {existing}")
         name = input(f"Нова назва [{existing.name}]: ").strip() or existing.name
-        raw_rate = input(f"Нова погодинна ставка [{existing.hourly_rate}]: ").strip().replace(",", ".")
-        raw_min = input(f"Новий мінімальний час, хв [{existing.min_minutes}]: ").strip()
+        hourly_rate = self._read_optional_float(
+            f"Нова погодинна ставка [{existing.hourly_rate}]: ",
+            default=existing.hourly_rate,
+            min_value=0.01,
+            max_value=10000.0,
+        )
+        if hourly_rate is None:
+            return
+        min_minutes = self._read_optional_int(
+            f"Новий мінімальний час, хв [{existing.min_minutes}]: ",
+            default=existing.min_minutes,
+            min_value=0,
+            max_value=1440,
+        )
+        if min_minutes is None:
+            return
         description = input(f"Новий опис [{existing.description}]: ").strip() or existing.description
-
-        try:
-            hourly_rate = float(raw_rate) if raw_rate else existing.hourly_rate
-            min_minutes = int(raw_min) if raw_min else existing.min_minutes
-        except ValueError:
-            print("Помилка валідації: некоректний числовий формат ставки або хвилин.")
-            return
-
-        if not (0.01 <= hourly_rate <= 10000.0) or not (0 <= min_minutes <= 1440):
-            print("Помилка діапазону: ставка має бути в межах 0.01..10000 грн, а мінімальний час 0..1440 хв.")
-            return
 
         updated = TariffRule(
             id=existing.id,
@@ -568,13 +640,12 @@ class ParkingService:
             print("Помилка валідації: назва не може бути порожньою, ставка > 0, мінімальний час >= 0.")
             return
 
-        try:
-            if self.db.update_tariff(updated):
-                print(f"Оновлено: {self.db.get_tariff_by_id(existing.id)}")
-        except sqlite3.IntegrityError as err:
-            print(f"Помилка обмеження SQLite: тариф з такою назвою вже існує або порушено умову ({err}).")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
+        ok = self._execute_db_operation(
+            lambda: self.db.update_tariff(updated),
+            integrity_message="тариф з такою назвою вже існує або порушено умову.",
+        )
+        if ok:
+            print(f"Оновлено: {self.db.get_tariff_by_id(existing.id)}")
 
     def _delete_tariff(self) -> None:
         tariff_id = self._read_int("Введіть ID тарифу для видалення: ", min_value=1)
@@ -590,13 +661,13 @@ class ParkingService:
             print("Видалення скасовано.")
             return
 
-        try:
-            if self.db.delete_tariff(tariff_id):
-                print(f"Тариф з ID {tariff_id} видалено.")
-        except sqlite3.IntegrityError as err:
-            print(f"Відмова (FOREIGN KEY ON DELETE RESTRICT): неможливо видалити тариф, бо до нього прив'язані місця ({err}).")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
+        ok = self._execute_db_operation(
+            lambda: self.db.delete_tariff(tariff_id),
+            error_prefix="Відмова",
+            integrity_message="неможливо видалити тариф, бо до нього прив'язані місця.",
+        )
+        if ok:
+            print(f"Тариф з ID {tariff_id} видалено.")
 
     def _edit_spot(self) -> None:
         spot_id = self._read_int("Введіть ID паркувального місця для редагування: ", min_value=1)
@@ -610,16 +681,12 @@ class ParkingService:
         print(f"Поточний запис: {existing}")
         new_code = input(f"Новий код місця [{existing.spot_code}]: ").strip() or existing.spot_code
         new_zone = input(f"Нова зона [{existing.zone}]: ").strip() or existing.zone
-        raw_tariff_id = input(f"Новий ID тарифу [{existing.tariff_id}]: ").strip()
-
-        try:
-            new_tariff_id = int(raw_tariff_id) if raw_tariff_id else existing.tariff_id
-        except ValueError:
-            print("Помилка валідації: ID тарифу має бути цілим числом.")
-            return
-
-        if new_tariff_id <= 0:
-            print("Помилка діапазону: ID тарифу має бути додатним числом.")
+        new_tariff_id = self._read_optional_int(
+            f"Новий ID тарифу [{existing.tariff_id}]: ",
+            default=existing.tariff_id,
+            min_value=1,
+        )
+        if new_tariff_id is None:
             return
 
         if existing.status == "occupied" and new_tariff_id != existing.tariff_id:
@@ -637,13 +704,12 @@ class ParkingService:
             tariff_id=new_tariff_id,
             status=existing.status,
         )
-        try:
-            if self.db.update_spot(updated):
-                print(f"Оновлено: {self.db.get_spot_by_id(existing.id)}")
-        except sqlite3.IntegrityError as err:
-            print(f"Помилка обмеження SQLite: місце з таким кодом уже існує або порушено зв'язок ({err}).")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
+        ok = self._execute_db_operation(
+            lambda: self.db.update_spot(updated),
+            integrity_message="місце з таким кодом уже існує або порушено зв'язок.",
+        )
+        if ok:
+            print(f"Оновлено: {self.db.get_spot_by_id(existing.id)}")
 
     def _delete_spot(self) -> None:
         spot_id = self._read_int("Введіть ID паркувального місця для видалення: ", min_value=1)
@@ -663,13 +729,13 @@ class ParkingService:
             print("Видалення скасовано.")
             return
 
-        try:
-            if self.db.delete_spot(spot_id):
-                print(f"Паркувальне місце з ID {spot_id} видалено.")
-        except sqlite3.IntegrityError as err:
-            print(f"Відмова (FOREIGN KEY ON DELETE RESTRICT): неможливо видалити місце, бо з ним пов'язані сесії ({err}).")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
+        ok = self._execute_db_operation(
+            lambda: self.db.delete_spot(spot_id),
+            error_prefix="Відмова",
+            integrity_message="неможливо видалити місце, бо з ним пов'язані сесії.",
+        )
+        if ok:
+            print(f"Паркувальне місце з ID {spot_id} видалено.")
 
     def _edit_vehicle(self) -> None:
         vehicle_id = self._read_int("Введіть ID автомобіля для редагування: ", min_value=1)
@@ -695,13 +761,12 @@ class ParkingService:
             print("Помилка валідації: усі поля автомобіля мають бути заповнені.")
             return
 
-        try:
-            if self.db.update_vehicle(updated):
-                print(f"Оновлено: {self.db.get_vehicle_by_id(existing.id)}")
-        except sqlite3.IntegrityError as err:
-            print(f"Помилка обмеження SQLite: автомобіль з таким номером уже зареєстровано ({err}).")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
+        ok = self._execute_db_operation(
+            lambda: self.db.update_vehicle(updated),
+            integrity_message="автомобіль з таким номером уже зареєстровано.",
+        )
+        if ok:
+            print(f"Оновлено: {self.db.get_vehicle_by_id(existing.id)}")
 
     def _delete_vehicle(self) -> None:
         vehicle_id = self._read_int("Введіть ID автомобіля для видалення: ", min_value=1)
@@ -717,10 +782,10 @@ class ParkingService:
             print("Видалення скасовано.")
             return
 
-        try:
-            if self.db.delete_vehicle(vehicle_id):
-                print(f"Автомобіль з ID {vehicle_id} видалено.")
-        except sqlite3.IntegrityError as err:
-            print(f"Відмова (FOREIGN KEY ON DELETE RESTRICT): неможливо видалити авто, бо за ним закріплені сесії ({err}).")
-        except sqlite3.Error as err:
-            print(f"Помилка бази даних SQLite: {err}")
+        ok = self._execute_db_operation(
+            lambda: self.db.delete_vehicle(vehicle_id),
+            error_prefix="Відмова",
+            integrity_message="неможливо видалити авто, бо за ним закріплені сесії.",
+        )
+        if ok:
+            print(f"Автомобіль з ID {vehicle_id} видалено.")
